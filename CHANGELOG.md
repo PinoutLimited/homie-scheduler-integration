@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- **Disabled slots no longer keep the device on:** a disabled slot was still treated as active during its time window. A slot ending inside that window did not turn the device off (it ran until max run time), and a manual turn-off was immediately reverted.
+
 ## [1.1.0]
 
 ### Fault tolerance

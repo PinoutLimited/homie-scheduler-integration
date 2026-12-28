@@ -1237,7 +1237,10 @@ class SchedulerCoordinator:
         return str(mode).strip().lower() != "off"
 
     def _is_item_active(self, item: dict[str, Any], now: datetime) -> bool:
-        """Check if a schedule item is currently active."""
+        """Check if a schedule item is enabled and currently in its time window."""
+        if not item.get(ITEM_ENABLED, True):
+            return False
+
         time_str = item.get(ITEM_TIME)
         duration = _item_duration_minutes(item)
         weekdays = item.get(ITEM_WEEKDAYS, [])
