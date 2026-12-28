@@ -30,7 +30,11 @@ STORAGE_KEY_LAST_RUNS_PREFIX = "homie_scheduler_last_runs"
 
 from .const import (
     CONF_ENTITY_MAX_RUNTIME,
+    BUTTON_SETTLE_SECONDS,
     RECOVERY_AFTER_SLOT_END_SECONDS,
+    TURN_OFF_GIVE_UP_MISSING_ATTEMPTS,
+    TURN_OFF_RETRY_MAX_SECONDS,
+    TURN_OFF_RETRY_MIN_SECONDS,
     ITEM_DURATION,
     ITEM_ENTITY_ID,
     ITEM_ENABLED,
@@ -66,6 +70,43 @@ def _entity_state_is_on(entity_id: str, state_obj: Any) -> bool:
     if domain in _SUPPORTED_DOMAINS_OFF_MEANS_OFF:
         return state != "off"
     return state == STATE_ON.lower()
+
+
+def _entity_is_unreachable(state_obj: Any) -> bool:
+    """Return True if we cannot tell whether the entity is on (no state, unavailable, unknown)."""
+    return state_obj is None or str(state_obj.state).lower() in ("unavailable", "unknown")
+
+
+# Keys of a service call that select what it acts on
+_TARGET_KEYS: frozenset[str] = frozenset({"entity_id", "device_id", "area_id", "floor_id", "label_id"})
+
+
+def resolve_slot_service(entity_id: str, service: dict[str, Any]) -> tuple[str, str, dict[str, Any]]:
+    """Return (domain, service, data) for a slot's service_start/service_end.
+
+    A slot may only control its own entity: the service must belong to the entity's domain
+    (or be homeassistant.turn_on/turn_off), and the target is always the slot's entity.
+    Cards up to 1.1.4 store switch.turn_on/turn_off for every device; Home Assistant's own
+    turn_on/turn_off does what they mean.
+    Raises ValueError for any other service.
+    """
+    entity_domain = entity_id.split(".")[0]
+    name = str(service["name"])
+    domain, method = name.split(".", 1) if "." in name else (entity_domain, name)
+    if domain != entity_domain:
+        if domain not in ("homeassistant", "switch") or method not in (SERVICE_TURN_ON, SERVICE_TURN_OFF):
+            raise ValueError(f"Service {domain}.{method} cannot be used in a slot for {entity_id}")
+        domain = "homeassistant"
+    data = {k: v for k, v in (service.get("value") or {}).items() if k not in _TARGET_KEYS}
+    data["entity_id"] = entity_id
+    return domain, method, data
+
+
+def _service_turns_off(service: dict[str, Any]) -> bool:
+    """Return True if the device is expected to report off after this service."""
+    if str(service["name"]).rsplit(".", 1)[-1] == SERVICE_TURN_OFF:
+        return True
+    return str((service.get("value") or {}).get("hvac_mode", "")).strip().lower() == "off"
 
 
 def _item_duration_minutes(item: dict[str, Any]) -> int | None:
@@ -131,14 +172,31 @@ class SchedulerCoordinator:
         # Max runtime monitoring
         # Key: entity_id, Value: cancel function for auto-shutoff timer
         self._max_runtime_timers: dict[str, CALLBACK_TYPE] = {}
+        # Key: entity_id, Value: moment the limit of the current run is reached
+        self._max_runtime_deadlines: dict[str, datetime] = {}
+
+        # When the current run of each entity began. Kept while the entity is unreachable, so a lost
+        # connection does not restart the max runtime; removed when the entity reports off.
+        self._run_started: dict[str, datetime] = {}
+        # The same, but only for runs whose switch from off to on was really seen (not after a restart)
+        self._seen_turning_on: dict[str, datetime] = {}
+
+        # Turn-offs waiting for the entity to report off: {entity_id: {service, attempt, cancel}}
+        self._pending_off: dict[str, dict[str, Any]] = {}
+
+        # Delayed startup checks, cancelled on stop
+        self._startup_check_cancels: list[CALLBACK_TYPE] = []
         
-        # Expected turn-off time for max_runtime monitors (Unix timestamp in ms)
-        # Key: entity_id, Value: turn_off_time_ms (when monitor will turn off the entity)
+        # Expected turn-off time shown by the cards: earliest of slot end, button end and max runtime
+        # Key: entity_id, Value: Unix timestamp in ms
         self._max_runtime_turn_off_times: dict[str, int] = {}
 
         # Button-card turn-off timers (run for / recirculation): server-side so they fire after app close
         # Key: entity_id, Value: cancel callback for async_call_later
         self._button_turn_off_cancels: dict[str, CALLBACK_TYPE] = {}
+        # When each button was last pressed, and the delayed checks whether its device is still off
+        self._button_pressed_at: dict[str, datetime] = {}
+        self._button_check_cancels: dict[str, CALLBACK_TYPE] = {}
 
         # Skip turn-on on first reschedule after startup (prevents boiler turning on after HA restart)
         self._cold_start: bool = True
@@ -413,22 +471,18 @@ class SchedulerCoordinator:
 
             # Restore button turn-off timers (run for / recirculation) from active_buttons
             self._restore_button_turn_off_timers()
-            
-            # Check entities with max_runtime - if already ON, start monitoring (at_startup=True:
-            # do not skip for active slot, so we always enforce max_runtime after power loss/restart)
-            def _start_monitors_for_on_entities(at_startup: bool = True) -> None:
-                entity_max_runtime = self._get_entity_max_runtime()
-                for entity_id, max_minutes in entity_max_runtime.items():
-                    if max_minutes > 0:
-                        state = self.hass.states.get(entity_id)
-                        if _entity_state_is_on(entity_id, state):
-                            self._start_max_runtime_monitor(entity_id, at_startup=at_startup)
 
-            _start_monitors_for_on_entities(at_startup=True)
-            # Retry after 5s: restore_state may apply after integration startup
-            async_call_later(self.hass, 5.0, lambda _: _start_monitors_for_on_entities(at_startup=True))
-            # Retry after 30s: late state restore (e.g. slow device)
-            async_call_later(self.hass, 30.0, lambda _: _start_monitors_for_on_entities(at_startup=True))
+            # Entities that are already on get their max runtime timer. Repeated later because
+            # some states are restored after the integration has started.
+            self._sync_max_runtime_monitors()
+
+            @callback
+            def _check_again(_now: datetime) -> None:
+                self._sync_max_runtime_monitors()
+
+            self._startup_check_cancels = [
+                async_call_later(self.hass, delay, _check_again) for delay in (5.0, 30.0)
+            ]
             # Latest activity: one refresh from history at start only
             await self._async_refresh_last_runs_from_history()
         except Exception as e:
@@ -443,7 +497,14 @@ class SchedulerCoordinator:
             if cancel:
                 cancel()
         self._entity_next_transition.clear()
-        
+
+        for cancel in self._startup_check_cancels:
+            cancel()
+        self._startup_check_cancels = []
+
+        for entity_id in list(self._pending_off):
+            self._cancel_pending_off(entity_id)
+
         # Cancel all max runtime timers
         for entity_id in list(self._max_runtime_timers.keys()):
             self._stop_max_runtime_monitor(entity_id)
@@ -451,6 +512,9 @@ class SchedulerCoordinator:
         # Cancel all button turn-off timers
         for eid in list(self._button_turn_off_cancels.keys()):
             self._cancel_button_turn_off(eid)
+        for cancel in self._button_check_cancels.values():
+            cancel()
+        self._button_check_cancels.clear()
 
         # Cancel all state listeners
         for cancel_listener in self._cancel_state_listeners.values():
@@ -458,16 +522,19 @@ class SchedulerCoordinator:
                 cancel_listener()
         self._cancel_state_listeners.clear()
         self._entity_states.clear()
+        self._run_started.clear()
+        self._seen_turning_on.clear()
 
     async def async_reload(self) -> None:
         """Reload scheduler after config change (options, items, entity_max_runtime, active_buttons)."""
-        # Do not stop/restart max_runtime monitors — "Runs will be off" must not be touched by schedule toggle
-        # (only slot that is active at current time controls turn-off; max_runtime is for manual/button run)
-
         # Restore button turn-off timers from active_buttons (so they survive app close)
         self._restore_button_turn_off_timers()
         
         await self._async_reschedule(skip_enforce=True)
+
+        # Limits may have been added, changed or removed, and a deleted slot or a disabled scheduler
+        # no longer turns the entity off. Timers count from the start of the run, so they do not restart.
+        self._sync_max_runtime_monitors()
 
     @callback
     def _handle_switch_state_change(self, event) -> None:
@@ -496,37 +563,40 @@ class SchedulerCoordinator:
                     )
                 )
 
-        # Entity turned on (including when old_state was None — e.g. after HA restart or first event)
-        if new_is_on and not old_was_on:
-            entity_state = self._entity_states.get(entity_id, {})
-            if entity_state.get("blocked_until"):
-                entity_state["blocked_until"] = None
-            self._entity_states[entity_id] = entity_state
-            self._start_max_runtime_monitor(entity_id)
-        elif new_is_on:
-            # Entity is on but we may have no timer (e.g. state restored after our 30s retry)
-            if (
-                entity_id not in self._max_runtime_turn_off_times
-                and entity_id not in self._max_runtime_timers
-                and self._get_entity_max_runtime().get(entity_id, 0) > 0
-            ):
-                self._start_max_runtime_monitor(entity_id, at_startup=True)
-        
-        if not new_is_on:
+        if _entity_is_unreachable(new_state):
+            # Not a turn-off: keep the run, its max runtime, the button timer and any pending turn-off
+            return
+
+        if new_is_on:
+            if not old_was_on:
+                # Turned on, or back after a lost connection
+                self._entity_states.setdefault(entity_id, {})["blocked_until"] = None
+                if old_state is not None and not _entity_is_unreachable(old_state):
+                    self._seen_turning_on[entity_id] = dt_util.as_utc(new_state.last_changed)
+            self._sync_max_runtime_monitor(entity_id)
+            if not old_was_on and entity_id in self._pending_off:
+                # It was due to be turned off while unreachable
+                self._pending_off[entity_id]["attempt"] = 0
+                self.hass.async_create_task(self._async_send_pending_off(entity_id))
+        else:
+            self._seen_turning_on.pop(entity_id, None)
+            run_started = self._run_started.pop(entity_id, None)
+            if run_started is None and old_was_on:
+                run_started = dt_util.as_utc(old_state.last_changed)
+            self._cancel_pending_off(entity_id)
             self._stop_max_runtime_monitor(entity_id)
-            self.hass.async_create_task(self._async_clear_active_button_on_turn_off(entity_id))
+            if run_started is not None:
+                self.release_active_button(entity_id)
             # Latest activity: update from state_changed (same event source as Logbook). Only this entity_id is tracked;
             # if an external button toggles another entity (e.g. input_boolean), add that entity to scheduler config.
-            if old_state and old_was_on:
+            if run_started is not None:
                 try:
-                    started_at = dt_util.as_utc(old_state.last_changed)
                     ended_at = dt_util.as_utc(new_state.last_changed)
-                    duration_seconds = max(0, int((ended_at - started_at).total_seconds()))
-                    duration_minutes = duration_seconds // 60
+                    duration_seconds = max(0, int((ended_at - run_started).total_seconds()))
                     self._entity_last_run[entity_id] = {
-                        "started_at": started_at.isoformat(),
+                        "started_at": run_started.isoformat(),
                         "ended_at": ended_at.isoformat(),
-                        "duration_minutes": duration_minutes,
+                        "duration_minutes": duration_seconds // 60,
                         "duration_seconds": duration_seconds,
                     }
                     self.notify_listeners_immediate()
@@ -544,11 +614,13 @@ class SchedulerCoordinator:
                 ]
                 winning_item = self._get_winning_active_item(items_for_entity, now)
                 if winning_item:
-                    slot_end = self._calculate_item_end(winning_item, now)
-                    if slot_end:
-                        entity_state = self._entity_states.get(entity_id, {"scheduler_controlled_on": False})
-                        entity_state["blocked_until"] = slot_end
-                        self._entity_states[entity_id] = entity_state
+                    # A slot without duration counts as active until midnight
+                    slot_end = self._calculate_item_end(winning_item, now) or (
+                        dt_util.start_of_local_day(now) + timedelta(days=1)
+                    )
+                    entity_state = self._entity_states.get(entity_id, {"scheduler_controlled_on": False})
+                    entity_state["blocked_until"] = slot_end
+                    self._entity_states[entity_id] = entity_state
             except Exception:
                 pass
             if entity_id in self._entity_states:
@@ -565,13 +637,26 @@ class SchedulerCoordinator:
                       Use when config changed (user toggled slots) — boiler on/off only on timer fire.
         """
         try:
+            # A slot start or end that is due right now, but whose timer has not fired yet, must not get lost
+            due = [eid for eid, when in self._entity_next_transition.items() if when <= dt_util.now()]
+
             # Cancel all per-entity timers (will be re-set per entity below)
             for entity_id in list(self._entity_cancel_timers.keys()):
                 cancel = self._entity_cancel_timers.pop(entity_id, None)
                 if cancel:
                     cancel()
             self._entity_next_transition.clear()
-            
+
+            # Also while disabled: max runtime and button timers rely on state changes
+            current_entity_ids = self._get_tracked_entity_ids_for_last_run() | set(self._pending_off)
+            for entity_id in current_entity_ids - set(self._cancel_state_listeners):
+                self._cancel_state_listeners[entity_id] = async_track_state_change_event(
+                    self.hass,
+                    [entity_id],
+                    self._handle_switch_state_change,
+                )
+                self._entity_states.setdefault(entity_id, {"scheduler_controlled_on": False})
+
             if not self.is_enabled:
                 self._notify_listeners()
                 return
@@ -591,34 +676,11 @@ class SchedulerCoordinator:
                     items_by_entity[entity_id] = []
                 items_by_entity[entity_id].append(item)
             
-            # Update state listeners: items + entity_max_runtime + active_buttons (last_run for recirculation-only entities)
-            entity_max_runtime = self._get_entity_max_runtime()
-            max_runtime_entity_ids = {eid for eid, mins in entity_max_runtime.items() if eid and mins > 0}
-            active_buttons_entity_ids = set(self.entry.options.get(STORAGE_ACTIVE_BUTTONS, {}).keys())
-            last_run_entity_ids = set(self._entity_last_run.keys())
-            current_entity_ids = set(items_by_entity.keys()) | max_runtime_entity_ids | active_buttons_entity_ids | last_run_entity_ids
-            existing_entity_ids = set(self._cancel_state_listeners.keys())
-            
-            # Add listeners for new entities
-            for entity_id in current_entity_ids - existing_entity_ids:
-                self._cancel_state_listeners[entity_id] = async_track_state_change_event(
-                    self.hass,
-                    [entity_id],
-                    self._handle_switch_state_change,
-                )
-                self._entity_states[entity_id] = self._entity_states.get(entity_id) or {
-                    "scheduler_controlled_on": False,
-                }
-            
             # Remove listeners for entities no longer in config; turn off if currently on (we controlled by schedule)
-            for entity_id in existing_entity_ids - current_entity_ids:
-                state = self.hass.states.get(entity_id)
-                if state and _entity_state_is_on(entity_id, state):
-                    domain = entity_id.split(".")[0] if "." in entity_id else "switch"
-                    if self.hass.services.has_service(domain, "turn_off"):
-                        self.hass.async_create_task(
-                            self.hass.services.async_call(domain, "turn_off", {"entity_id": entity_id}, blocking=True)
-                        )
+            for entity_id in set(self._cancel_state_listeners) - current_entity_ids:
+                if _entity_state_is_on(entity_id, self.hass.states.get(entity_id)):
+                    self.hass.async_create_task(self._async_request_off(entity_id))
+                self._run_started.pop(entity_id, None)
                 if entity_id in self._cancel_state_listeners:
                     self._cancel_state_listeners[entity_id]()
                     del self._cancel_state_listeners[entity_id]
@@ -651,6 +713,10 @@ class SchedulerCoordinator:
                             self.hass, delay, self._make_entity_transition_callback(entity_id)
                         )
             
+            if skip_enforce:
+                for entity_id in due:
+                    self.hass.async_create_task(self._async_handle_entity_transition(entity_id))
+
             # Notify listeners (entities)
             self._notify_listeners()
 
@@ -718,7 +784,8 @@ class SchedulerCoordinator:
                 return
             
             domain = entity_id.split(".")[0] if "." in entity_id else "switch"
-            is_on = _entity_state_is_on(entity_id, switch_state)
+            # Unreachable during a run counts as on, so a slot that ends meanwhile still turns it off
+            is_on = self._get_run_start(entity_id) is not None
 
             entity_state = self._entity_states.get(entity_id, {})
             scheduler_controlled = entity_state.get("scheduler_controlled_on", False)
@@ -793,51 +860,15 @@ class SchedulerCoordinator:
                 if should_be_on and winning_item and _item_duration_minutes(winning_item) is None:
                     should_be_on = False
                 if should_be_on:
-                    try:
-                        service_name = service_start["name"]
-                        if "." in service_name:
-                            service_domain, service_method = service_name.split(".", 1)
-                        else:
-                            service_domain = domain
-                            service_method = service_name
-                        service_value = dict(service_start["value"])
-                        if "entity_id" not in service_value:
-                            service_value["entity_id"] = entity_id
-                        entity_state["scheduler_controlled_on"] = True
-                        self._entity_states[entity_id] = entity_state
-                        if domain == "climate":
-                            await self._async_apply_climate_service_start(entity_id, service_start)
-                        else:
-                            await self.hass.services.async_call(
-                                service_domain, service_method, service_value, blocking=True
-                            )
-                        now = dt_util.now()
-                        winning_item_now = self._get_winning_active_item(items, now)
-                        if winning_item_now:
-                            slot_end = self._calculate_item_end(winning_item_now, now)
-                            if slot_end:
-                                actual_end = self._effective_turn_off_time(entity_id, slot_end, entity_start=now)
-                                turn_off_time_ms = int(actual_end.timestamp() * 1000)
-                                self._max_runtime_turn_off_times[entity_id] = turn_off_time_ms
-                        self._notify_listeners()
-                    except Exception as e:
-                        _LOGGER.error("Failed to call service_start for %s (enforce on startup): %s", entity_id, e)
+                    await self._async_start_slot(entity_id, service_start)
+                elif self._get_button_end(entity_id):
+                    pass  # "Run for" goes on after the restart
+                elif is_on:
+                    await self._async_end_slot(entity_id, service_end)
                 else:
-                    service_end_to_use = service_end or {"name": f"{domain}.turn_off", "value": {"entity_id": entity_id}}
-                    try:
-                        sn = service_end_to_use["name"]
-                        sd, sm = (sn.split(".", 1) if "." in sn else (domain, sn))
-                        sv = dict(service_end_to_use["value"])
-                        if "entity_id" not in sv:
-                            sv["entity_id"] = entity_id
-                        await self.hass.services.async_call(sd, sm, sv, blocking=True)
-                        entity_state["scheduler_controlled_on"] = False
-                        self._entity_states[entity_id] = entity_state
-                        if entity_id in self._max_runtime_turn_off_times:
-                            del self._max_runtime_turn_off_times[entity_id]
-                        self._notify_listeners()
-                    except Exception as e:
-                        _LOGGER.error("Failed to call service_end for %s (enforce on startup): %s", entity_id, e)
+                    await self._async_call_slot_service(
+                        entity_id, service_end or {"name": f"{domain}.{SERVICE_TURN_OFF}"}
+                    )
                 return
 
             if should_be_on:
@@ -846,246 +877,163 @@ class SchedulerCoordinator:
                     # Exception: when at_slot_transition (timer fired at slot start), always turn on so Cool slot turns on AC.
                     if self._cold_start and not at_slot_transition:
                         return
-                    # Need to turn on — entity was OFF; apply slot (e.g. climate.set_hvac_mode Cool)
-                    # Logic: turn off at slot_end; cap by max_runtime if slot_duration > max_runtime
-                    try:
-                        # Parse service name (format: "domain.service_name")
-                        service_name = service_start["name"]
-                        if "." in service_name:
-                            service_domain, service_method = service_name.split(".", 1)
-                        else:
-                            # Fallback: use domain from entity_id
-                            service_domain = domain
-                            service_method = service_name
-                        
-                        # Merge entity_id into service value if not present
-                        service_value = dict(service_start["value"])
-                        if "entity_id" not in service_value:
-                            service_value["entity_id"] = entity_id
-                        
-                        # Mark that scheduler is turning on (set before call so state_changed sees it immediately)
-                        entity_state["scheduler_controlled_on"] = True
-                        self._entity_states[entity_id] = entity_state
-                        if domain == "climate":
-                            await self._async_apply_climate_service_start(entity_id, service_start)
-                        else:
-                            await self.hass.services.async_call(
-                                service_domain,
-                                service_method,
-                                service_value,
-                                blocking=True,
-                            )
-                        # Store slot end time in _max_runtime_turn_off_times; cap by max_runtime (single place)
-                        now = dt_util.now()
-                        winning_item_now = self._get_winning_active_item(items, now)
-                        if winning_item_now:
-                            slot_end = self._calculate_item_end(winning_item_now, now)
-                            if slot_end:
-                                actual_end = self._effective_turn_off_time(entity_id, slot_end, entity_start=now)
-                                turn_off_time_ms = int(actual_end.timestamp() * 1000)
-                                self._max_runtime_turn_off_times[entity_id] = turn_off_time_ms
-                                self._notify_listeners()
-                            else:
-                                entity_max_runtime = self._get_entity_max_runtime()
-                                max_minutes = entity_max_runtime.get(entity_id, 0)
-                                if max_minutes > 0:
-                                    actual_end = now + timedelta(minutes=max_minutes)
-                                    self._max_runtime_turn_off_times[entity_id] = int(actual_end.timestamp() * 1000)
-                                    self._notify_listeners()
-                    except Exception as e:
-                        _LOGGER.error("Failed to call service_start for %s: %s", entity_id, e)
-                else:
-                    # Already on — for climate, if mode differs from slot, apply slot mode/temperature
-                    # Use run_start = when entity actually turned on (last_changed) so max_runtime accounts for overlap
-                    if _climate_slot_mode_differs_from_current(entity_id, switch_state, service_start):
-                        try:
-                            service_name = service_start["name"]
-                            if "." in service_name:
-                                service_domain, service_method = service_name.split(".", 1)
-                            else:
-                                service_domain = domain
-                                service_method = service_name
-                            service_value = dict(service_start["value"])
-                            if "entity_id" not in service_value:
-                                service_value["entity_id"] = entity_id
-                            entity_state["scheduler_controlled_on"] = True
-                            self._entity_states[entity_id] = entity_state
-                            if domain == "climate":
-                                await self._async_apply_climate_service_start(entity_id, service_start)
-                            else:
-                                await self.hass.services.async_call(
-                                    service_domain,
-                                    service_method,
-                                    service_value,
-                                    blocking=True,
-                                )
-                            now = dt_util.now()
-                            run_start = (
-                                dt_util.as_utc(switch_state.last_changed)
-                                if (switch_state and getattr(switch_state, "last_changed", None))
-                                else now
-                            )
-                            winning_item_now = self._get_winning_active_item(items, now)
-                            if winning_item_now:
-                                slot_end = self._calculate_item_end(winning_item_now, now)
-                                if slot_end:
-                                    actual_end = self._effective_turn_off_time(entity_id, slot_end, entity_start=run_start)
-                                    turn_off_time_ms = int(actual_end.timestamp() * 1000)
-                                    self._max_runtime_turn_off_times[entity_id] = turn_off_time_ms
-                                    self._notify_listeners()
-                                else:
-                                    entity_max_runtime = self._get_entity_max_runtime()
-                                    max_minutes = entity_max_runtime.get(entity_id, 0)
-                                    if max_minutes > 0:
-                                        actual_end = run_start + timedelta(minutes=max_minutes)
-                                        self._max_runtime_turn_off_times[entity_id] = int(actual_end.timestamp() * 1000)
-                                        self._notify_listeners()
-                        except Exception as e:
-                            _LOGGER.error("Failed to call service_start for %s (mode correction): %s", entity_id, e)
-                        return
-                    # Already on, same mode (or not climate): turn_off = min(slot_end, entity_start + max_runtime)
-                    now = dt_util.now()
-                    winning_item_now = self._get_winning_active_item(items, now)
-                    slot_ends = [self._calculate_item_end(winning_item_now, now)] if winning_item_now else []
-                    slot_ends = [t for t in slot_ends if t is not None]
-                    stay_on_indefinitely = False
+                    await self._async_start_slot(entity_id, service_start)
+                    return
 
-                    if slot_ends:
-                        slot_end = max(slot_ends)
-                        actual_end = self._effective_turn_off_time(entity_id, slot_end)
-                        if actual_end is not None and actual_end <= now:
-                            actual_end = None  # Expired — will turn off
-                    else:
-                        # No-duration slots — check max_run_time only
-                        entity_max_runtime = self._get_entity_max_runtime()
-                        max_minutes = entity_max_runtime.get(entity_id, 0)
-                        if max_minutes > 0:
-                            switch_state_obj = self.hass.states.get(entity_id)
-                            if switch_state_obj and getattr(switch_state_obj, "last_changed", None):
-                                entity_start = dt_util.as_utc(switch_state_obj.last_changed)
-                            else:
-                                entity_start = now
-                            actual_end = entity_start + timedelta(minutes=max_minutes)
-                            if actual_end <= now:
-                                actual_end = None  # max_runtime exceeded — will turn off
-                        else:
-                            # No duration, no max_runtime — device stays on indefinitely
-                            actual_end = None
-                            stay_on_indefinitely = True
+                if self._is_max_runtime_reached(entity_id):
+                    await self._async_request_off(entity_id, service_end)
+                    return
 
-                    if stay_on_indefinitely:
-                        # Mark as scheduler-controlled, clear any stale turn-off time
-                        if not scheduler_controlled:
-                            entity_state["scheduler_controlled_on"] = True
-                            self._entity_states[entity_id] = entity_state
-                        if entity_id in self._max_runtime_turn_off_times:
-                            del self._max_runtime_turn_off_times[entity_id]
-                            self._notify_listeners()
-                    elif actual_end is None:
-                        # elapsed >= max_runtime or remaining <= 0 — turn off now
-                        if not scheduler_controlled:
-                            entity_state["scheduler_controlled_on"] = True
-                            self._entity_states[entity_id] = entity_state
-                        if not service_end:
-                            service_end = {"name": f"{domain}.turn_off", "value": {"entity_id": entity_id}}
-                        if service_end:
-                            try:
-                                sn = service_end["name"]
-                                sd, sm = (sn.split(".", 1) if "." in sn else (domain, sn))
-                                sv = dict(service_end["value"])
-                                if "entity_id" not in sv:
-                                    sv["entity_id"] = entity_id
-                                await self.hass.services.async_call(sd, sm, sv, blocking=True)
-                                entity_state["scheduler_controlled_on"] = False
-                                self._entity_states[entity_id] = entity_state
-                                if entity_id in self._max_runtime_turn_off_times:
-                                    del self._max_runtime_turn_off_times[entity_id]
-                                self._notify_listeners()
-                            except Exception as e:
-                                _LOGGER.error("Failed to turn off %s: %s", entity_id, e)
-                    else:
-                        if not scheduler_controlled:
-                            entity_state["scheduler_controlled_on"] = True
-                            self._entity_states[entity_id] = entity_state
-                        turn_off_time_ms = int(actual_end.timestamp() * 1000)
-                        # Only overwrite max_runtime_turn_off_times if enforcement is SHORTER than button timer.
-                        # Don't extend the button's own timer to max_runtime — that would break "will be off" display.
-                        existing_turn_off = self._max_runtime_turn_off_times.get(entity_id, 0)
-                        if not existing_turn_off or turn_off_time_ms < existing_turn_off:
-                            self._max_runtime_turn_off_times[entity_id] = turn_off_time_ms
-                        # Update active_buttons.timer_end only if enforcement SHORTENS the existing timer.
-                        active_buttons = dict(self.entry.options.get(STORAGE_ACTIVE_BUTTONS, {}))
-                        if entity_id in active_buttons:
-                            existing_btn_timer = active_buttons[entity_id].get("timer_end", 0)
-                            if not existing_btn_timer or turn_off_time_ms < int(existing_btn_timer):
-                                remaining_min = int((actual_end - now).total_seconds() // 60)
-                                active_buttons[entity_id] = {
-                                    **active_buttons[entity_id],
-                                    "timer_end": turn_off_time_ms,
-                                    "duration": remaining_min,
-                                }
-                                new_options = {**self.entry.options, STORAGE_ACTIVE_BUTTONS: active_buttons}
-                                self.hass.config_entries.async_update_entry(self.entry, options=new_options)
-                        self._notify_listeners()
-                
-            elif not should_be_on and is_on:
+                # The slot keeps it on, so an earlier slot's unconfirmed turn-off no longer applies
+                self._cancel_pending_off(entity_id)
+                if _climate_slot_mode_differs_from_current(entity_id, switch_state, service_start):
+                    await self._async_start_slot(entity_id, service_start)
+                    return
+                if not scheduler_controlled:
+                    entity_state["scheduler_controlled_on"] = True
+                    self._entity_states[entity_id] = entity_state
+                self._refresh_turn_off_time(entity_id)
+                self._shorten_active_button(entity_id)
+
+            elif is_on and entity_id not in self._pending_off:
                 # Need to turn off when: scheduler_controlled, or just past slot end (recovery), or winning slot wants off
                 now = dt_util.now()
-                schedule_wants_off_explicitly = (
-                    winning_item is not None
-                    and not self._winning_item_wants_on(entity_id, winning_item)
-                )
-                just_past_slot_end = not scheduler_controlled and self._is_just_after_slot_end(
-                    items, now, RECOVERY_AFTER_SLOT_END_SECONDS
-                )
-                if scheduler_controlled or just_past_slot_end or schedule_wants_off_explicitly:
-                    if not service_end:
-                        service_end = {"name": f"{domain}.turn_off", "value": {"entity_id": entity_id}}
-                    if service_end:
-                        try:
-                            # Parse service name (format: "domain.service_name")
-                            service_name = service_end["name"]
-                            if "." in service_name:
-                                service_domain, service_method = service_name.split(".", 1)
-                            else:
-                                # Fallback: use domain from entity_id
-                                service_domain = domain
-                                service_method = service_name
-                            
-                            # Merge entity_id into service value if not present
-                            service_value = dict(service_end["value"])
-                            if "entity_id" not in service_value:
-                                service_value["entity_id"] = entity_id
-                            
-                            await self.hass.services.async_call(
-                                service_domain,
-                                service_method,
-                                service_value,
-                                blocking=True,
-                            )
-                            entity_state["scheduler_controlled_on"] = False
-                            self._entity_states[entity_id] = entity_state
-                            
-                            # Clear slot end time from _max_runtime_turn_off_times
-                            if entity_id in self._max_runtime_turn_off_times:
-                                del self._max_runtime_turn_off_times[entity_id]
-                                self._notify_listeners()
-                        except Exception as e:
-                            _LOGGER.error("Failed to call service_end for %s: %s", entity_id, e)
-                    else:
-                        # No service_end and not switch - just mark as not controlled
+                if winning_item is not None:
+                    await self._async_request_off(entity_id, service_end)
+                elif self._get_button_end(entity_id):
+                    # The slot is over, but "Run for" is not: its own timer ends the run
+                    if scheduler_controlled:
                         entity_state["scheduler_controlled_on"] = False
-                        self._entity_states[entity_id] = entity_state
-                        
-                        # Clear slot end time from _max_runtime_turn_off_times
-                        if entity_id in self._max_runtime_turn_off_times:
-                            del self._max_runtime_turn_off_times[entity_id]
-                            self._notify_listeners()
-                else:
-                    pass  # Not controlled by scheduler - don't turn off
+                        self._refresh_turn_off_time(entity_id)
+                elif scheduler_controlled:
+                    await self._async_end_slot(entity_id, service_end)
+                elif (
+                    not service_end or _service_turns_off(service_end)
+                ) and self._is_just_after_slot_end(
+                    items, now, RECOVERY_AFTER_SLOT_END_SECONDS, self._seen_turning_on.get(entity_id)
+                ):
+                    await self._async_request_off(entity_id, service_end)
         except Exception as e:
             _LOGGER.error("Error enforcing switch state for %s: %s", entity_id, e, exc_info=True)
             # Don't re-raise - allow scheduler to continue
+
+    async def _async_call_slot_service(self, entity_id: str, service: dict[str, Any]) -> bool:
+        """Call a slot's service for its own entity. Return False (and log) if it is not allowed or fails."""
+        try:
+            domain, method, data = resolve_slot_service(entity_id, service)
+            await self.hass.services.async_call(domain, method, data, blocking=True)
+        except Exception as e:
+            _LOGGER.error("Failed to call slot service for %s: %s", entity_id, e)
+            return False
+        return True
+
+    async def _async_start_slot(self, entity_id: str, service_start: dict[str, Any]) -> None:
+        """Apply service_start and mark the run as controlled by the schedule."""
+        # Set before the call so state_changed sees it immediately
+        self._entity_states.setdefault(entity_id, {})["scheduler_controlled_on"] = True
+        if entity_id.split(".")[0] == "climate":
+            try:
+                await self._async_apply_climate_service_start(entity_id, service_start)
+            except Exception as e:
+                _LOGGER.error("Failed to call service_start for %s: %s", entity_id, e)
+        else:
+            await self._async_call_slot_service(entity_id, service_start)
+        self._refresh_turn_off_time(entity_id)
+
+    async def _async_end_slot(self, entity_id: str, service_end: dict[str, Any] | None) -> None:
+        """Apply service_end. A turn-off is repeated until confirmed; anything else is sent once."""
+        if service_end and not _service_turns_off(service_end):
+            # Released before the call: the state change it causes must not end the slot again
+            entity_state = self._entity_states.setdefault(entity_id, {})
+            entity_state["scheduler_controlled_on"] = False
+            if await self._async_call_slot_service(entity_id, service_end):
+                return
+        await self._async_request_off(entity_id, service_end)
+
+    async def _async_request_off(self, entity_id: str, service: dict[str, Any] | None = None) -> None:
+        """Turn the entity off and repeat with growing pauses until it reports off.
+
+        service: the slot's service_end; used only if it turns the entity off, else <domain>.turn_off.
+        """
+        if entity_id in self._pending_off:
+            return
+        self._entity_states.setdefault(entity_id, {})["scheduler_controlled_on"] = False
+        target = None
+        if service and _service_turns_off(service):
+            try:
+                target = resolve_slot_service(entity_id, service)
+            except ValueError as e:
+                _LOGGER.error("%s; using turn_off instead", e)
+        if target is None:
+            target = (entity_id.split(".")[0], SERVICE_TURN_OFF, {"entity_id": entity_id})
+        self._pending_off[entity_id] = {"service": target, "attempt": 0, "cancel": None}
+        await self._async_send_pending_off(entity_id)
+
+    async def _async_send_pending_off(self, entity_id: str) -> None:
+        """Send a pending turn-off unless the entity is already off, and plan the next check."""
+        pending = self._pending_off.get(entity_id)
+        if pending is None:
+            return
+        if self._clear_pending_off_if_confirmed(entity_id):
+            return
+        state = self.hass.states.get(entity_id)
+        if state is None and pending["attempt"] >= TURN_OFF_GIVE_UP_MISSING_ATTEMPTS:
+            self._cancel_pending_off(entity_id)
+            return
+
+        async def _check(_now: datetime) -> None:
+            pending["cancel"] = None
+            await self._async_send_pending_off(entity_id)
+
+        # Planned before the call: the call may take long, fail, or confirm at once
+        if pending["cancel"]:
+            pending["cancel"]()
+        delay = min(TURN_OFF_RETRY_MIN_SECONDS * 2 ** min(pending["attempt"], 10), TURN_OFF_RETRY_MAX_SECONDS)
+        pending["attempt"] += 1
+        pending["cancel"] = async_call_later(self.hass, delay, _check)
+
+        if _entity_is_unreachable(state):
+            return  # Sent as soon as it is back (see _handle_switch_state_change)
+        if pending["attempt"] > 1:
+            _LOGGER.warning("%s is still on, repeating turn-off (attempt %d)", entity_id, pending["attempt"])
+        domain, method, data = pending["service"]
+        try:
+            await self.hass.services.async_call(domain, method, data, blocking=True)
+        except Exception as e:
+            _LOGGER.warning("Turn-off of %s failed, will retry: %s", entity_id, e)
+        self._clear_pending_off_if_confirmed(entity_id)
+
+    def _clear_pending_off_if_confirmed(self, entity_id: str) -> bool:
+        """Drop the pending turn-off if the entity reports off. Return True if it does."""
+        state = self.hass.states.get(entity_id)
+        if _entity_is_unreachable(state) or _entity_state_is_on(entity_id, state):
+            return False
+        self._cancel_pending_off(entity_id)
+        return True
+
+    def _cancel_pending_off(self, entity_id: str) -> None:
+        """Stop repeating a turn-off."""
+        pending = self._pending_off.pop(entity_id, None)
+        if pending and pending["cancel"]:
+            pending["cancel"]()
+
+    def _shorten_active_button(self, entity_id: str) -> None:
+        """If the entity will be turned off before the button's own end, show that on the button."""
+        turn_off_ms = self._max_runtime_turn_off_times.get(entity_id)
+        button = (self.entry.options.get(STORAGE_ACTIVE_BUTTONS) or {}).get(entity_id)
+        if turn_off_ms is None or not button:
+            return
+        timer_end = button.get("timer_end", 0)
+        if timer_end and turn_off_ms >= int(timer_end):
+            return
+        remaining_min = int((turn_off_ms / 1000 - dt_util.utcnow().timestamp()) // 60)
+        active_buttons = {
+            **self.entry.options[STORAGE_ACTIVE_BUTTONS],
+            entity_id: {**button, "timer_end": turn_off_ms, "duration": remaining_min},
+        }
+        self.hass.config_entries.async_update_entry(
+            self.entry, options={**self.entry.options, STORAGE_ACTIVE_BUTTONS: active_buttons}
+        )
 
     def _make_entity_transition_callback(self, entity_id: str):
         """Return an async callback for async_call_later that handles this entity's transition."""
@@ -1308,70 +1256,53 @@ class SchedulerCoordinator:
         
         return None
     
-    def _effective_turn_off_time(
-        self, entity_id: str, proposed_end: datetime, entity_start: datetime | None = None
-    ) -> datetime:
-        """Single place: cap proposed_end by max_runtime from integration options.
-        Regardless of how the entity was turned on (slot, button, external), run never exceeds max_runtime.
-        entity_start: when the run started; if None, read from current switch state (only works if entity is on).
+    def _get_run_start(self, entity_id: str) -> datetime | None:
+        """Return when the current run began, or None if the entity is off.
+
+        An entity that became unreachable while on is still considered running.
         """
-        entity_max_runtime = self._get_entity_max_runtime()
-        max_minutes = entity_max_runtime.get(entity_id, 0)
-        if max_minutes <= 0:
-            return proposed_end
-        if entity_start is None:
-            switch_state = self.hass.states.get(entity_id)
-            if not switch_state or not _entity_state_is_on(entity_id, switch_state) or not getattr(switch_state, "last_changed", None):
-                return proposed_end
-            entity_start = dt_util.as_utc(switch_state.last_changed)
-        return min(proposed_end, entity_start + timedelta(minutes=max_minutes))
+        state = self.hass.states.get(entity_id)
+        if _entity_state_is_on(entity_id, state):
+            return self._run_started.setdefault(entity_id, dt_util.as_utc(state.last_changed))
+        if not _entity_is_unreachable(state):
+            self._run_started.pop(entity_id, None)
+        return self._run_started.get(entity_id)
+
+    def _get_max_runtime_deadline(self, entity_id: str) -> datetime | None:
+        """Return when the current run reaches the entity's max runtime, or None."""
+        max_minutes = self._get_entity_max_runtime().get(entity_id, 0)
+        run_start = self._get_run_start(entity_id)
+        if max_minutes <= 0 or run_start is None:
+            return None
+        return run_start + timedelta(minutes=max_minutes)
+
+    def _is_max_runtime_reached(self, entity_id: str) -> bool:
+        """Return True if the current run has used up the entity's max runtime."""
+        deadline = self._get_max_runtime_deadline(entity_id)
+        return deadline is not None and deadline <= dt_util.utcnow()
 
     def _calculate_next_transition_for_entity(
         self, items: list[dict[str, Any]], now: datetime, active_items: list[dict[str, Any]]
     ) -> datetime | None:
         """Calculate the next transition time (start or end) for a specific entity.
         
-        For active slots: use slot end capped by max_runtime (slot controls, max caps).
-        For entity on without active slot (manual/button): use max_runtime turn-off.
+        Candidates: end of active slots, max runtime of the current run, next slot starts.
         """
         candidates = []
-        
+
         # Get entity_id from items
         entity_id = items[0].get(ITEM_ENTITY_ID) if items else None
-        
-        # Add end times for currently active items — cap by max_runtime (single place)
-        switch_state = self.hass.states.get(entity_id) if entity_id else None
-        is_on = entity_id and switch_state and _entity_state_is_on(entity_id, switch_state)
-        run_start = dt_util.as_utc(switch_state.last_changed) if (is_on and switch_state and getattr(switch_state, "last_changed", None)) else now
-        has_duration_end = False
+
         for item in active_items:
-            next_end = self._calculate_item_end(item, now)
-            if next_end and entity_id:
-                capped = self._effective_turn_off_time(entity_id, next_end, entity_start=run_start)
-                candidates.append(capped)
-                has_duration_end = True
+            item_end = self._calculate_item_end(item, now)
+            if item_end:
+                candidates.append(item_end)
 
-        # For active no-duration items with max_runtime, add max_runtime as transition
-        if entity_id and active_items and not has_duration_end and is_on:
-            entity_max_runtime = self._get_entity_max_runtime()
-            max_minutes = entity_max_runtime.get(entity_id, 0)
-            if max_minutes > 0:
-                max_runtime_turn_off = run_start + timedelta(minutes=max_minutes)
-                if max_runtime_turn_off > now:
-                    candidates.append(max_runtime_turn_off)
+        # A limit already reached is not a transition: the turn-off is under way
+        deadline = self._get_max_runtime_deadline(entity_id) if entity_id else None
+        if deadline and deadline > now:
+            candidates.append(deadline)
 
-        # Add max_runtime turn-off only when entity is on but NO active slot (manual/button turn-on)
-        if entity_id and not active_items:
-            entity_max_runtime = self._get_entity_max_runtime()
-            max_minutes = entity_max_runtime.get(entity_id, 0)
-            if max_minutes > 0:
-                switch_state = self.hass.states.get(entity_id)
-                if _entity_state_is_on(entity_id, switch_state) and switch_state and getattr(switch_state, "last_changed", None):
-                    last_changed_dt = dt_util.as_utc(switch_state.last_changed)
-                    max_runtime_turn_off = last_changed_dt + timedelta(minutes=max_minutes)
-                    if max_runtime_turn_off > now:
-                        candidates.append(max_runtime_turn_off)
-        
         # Add all possible start times for this entity
         for item in items:
             if not item.get(ITEM_ENABLED, True):
@@ -1463,11 +1394,24 @@ class SchedulerCoordinator:
         return None
 
     def _is_just_after_slot_end(
-        self, items: list[dict[str, Any]], now: datetime, window_seconds: int | None = None
+        self,
+        items: list[dict[str, Any]],
+        now: datetime,
+        window_seconds: int | None = None,
+        turned_on_at: datetime | None = None,
     ) -> bool:
-        """Return True if now is within window_seconds after any slot's end (for recovery when timer was lost)."""
+        """Return True if now is within window_seconds after any slot's end (for recovery when timer was lost).
+
+        A slot that ended before turned_on_at does not count: that run was started by someone else.
+        """
         if window_seconds is None:
             window_seconds = RECOVERY_AFTER_SLOT_END_SECONDS
+
+        def _is_recent(end_dt: datetime) -> bool:
+            if turned_on_at and end_dt <= turned_on_at:
+                return False
+            return end_dt < now and (now - end_dt).total_seconds() <= window_seconds
+
         for item in items:
             if not item.get(ITEM_ENABLED, True):
                 continue
@@ -1485,14 +1429,14 @@ class SchedulerCoordinator:
             if now.weekday() in weekdays:
                 start_dt = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
                 end_dt = start_dt + timedelta(minutes=duration)
-                if end_dt < now and (now - end_dt).total_seconds() <= window_seconds:
+                if _is_recent(end_dt):
                     return True
             # Yesterday (slot ended in the night)
             yesterday = now.date() - timedelta(days=1)
             if yesterday.weekday() in weekdays:
                 start_dt = now.replace(hour=hour, minute=minute, second=0, microsecond=0) - timedelta(days=1)
                 end_dt = start_dt + timedelta(minutes=duration)
-                if end_dt < now and (now - end_dt).total_seconds() <= window_seconds:
+                if _is_recent(end_dt):
                     return True
         return False
 
@@ -1509,134 +1453,128 @@ class SchedulerCoordinator:
             return len(self._get_active_items_for_entity(items, now))
         return len(self._get_active_items(now))
 
-    def _validate_entity(self, entity_id: str) -> bool:
-        """Validate that entity exists and is a switch.
-        
-        Args:
-            entity_id: Entity ID to validate.
-            
-        Returns:
-            True if entity is valid, False otherwise.
+    def _sync_max_runtime_monitors(self) -> None:
+        """Bring all max runtime timers in line with current limits and states."""
+        for entity_id in (
+            set(self._get_entity_max_runtime()) | set(self._max_runtime_deadlines) | set(self._max_runtime_turn_off_times)
+        ):
+            self._sync_max_runtime_monitor(entity_id)
+
+    def _sync_max_runtime_monitor(self, entity_id: str) -> None:
+        """Start, move or stop the max runtime timer of one entity.
+
+        Runs whenever the entity is on, whoever turned it on and whether or not a slot is active.
         """
-        state = self.hass.states.get(entity_id)
-        if state is None:
-            _LOGGER.warning("Entity %s not found in hass.states", entity_id)
-            return False
-        domain = entity_id.split(".")[0] if "." in entity_id else "switch"
-        if not self.hass.services.has_service(domain, "turn_off"):
-            _LOGGER.warning(
-                "Entity %s (domain=%s): turn_off service not available",
-                entity_id, domain,
-            )
-            return False
-        return True
+        deadline = self._get_max_runtime_deadline(entity_id)
+        if deadline is None:
+            self._stop_max_runtime_monitor(entity_id)
+        elif deadline != self._max_runtime_deadlines.get(entity_id):
+            self._stop_max_runtime_monitor(entity_id)
+            self._max_runtime_deadlines[entity_id] = deadline
 
-    def _entity_has_active_slot(self, entity_id: str) -> bool:
-        """Return True if there is an active schedule slot for this entity (slot controls turn-off)."""
-        now = dt_util.now()
-        items_for_entity = [
-            i for i in self.items
-            if i.get(ITEM_ENTITY_ID) == entity_id and i.get(ITEM_ENABLED, True)
-        ]
-        return len(self._get_active_items_for_entity(items_for_entity, now)) > 0
+            async def _limit_reached(_now: datetime) -> None:
+                self._max_runtime_timers.pop(entity_id, None)
+                _LOGGER.warning("Max runtime reached for %s - auto shutting off", entity_id)
+                await self._async_request_off(entity_id)
 
-    def _start_max_runtime_monitor(self, entity_id: str, *, at_startup: bool = False) -> None:
-        """Start monitoring max runtime for entity.
-
-        Skips if entity has active slot (slot controls turn-off) — unless at_startup:
-        at startup we don't know who turned the entity on, so always enforce max_runtime.
-        """
-        # Get max_runtime from sub-entries or options
-        entity_max_runtime = self._get_entity_max_runtime()
-        max_minutes = entity_max_runtime.get(entity_id)
-        if not max_minutes or max_minutes <= 0:
-            return  # No max runtime configured
-        if not at_startup and self._entity_has_active_slot(entity_id):
-            return
-
-        # Validate entity
-        if not self._validate_entity(entity_id):
-            _LOGGER.warning("Entity validation failed for %s, skipping monitor", entity_id)
-            return
-
-        # Cancel existing timer if any
-        self._stop_max_runtime_monitor(entity_id)
-
-        # After restart we don't know when the entity was turned on — use state.last_changed so max_runtime is respected
-        switch_state = self.hass.states.get(entity_id)
-        run_start = None
-        if switch_state and getattr(switch_state, "last_changed", None):
-            run_start = dt_util.as_utc(switch_state.last_changed)
-        now = dt_util.utcnow()
-        elapsed_minutes = int((now - run_start).total_seconds() / 60) if run_start else 0
-        remaining_minutes = max(0, max_minutes - elapsed_minutes)
-
-        if remaining_minutes <= 0:
-            domain = entity_id.split(".")[0] if "." in entity_id else "switch"
-            self.hass.async_create_task(
-                self.hass.services.async_call(domain, "turn_off", {"entity_id": entity_id}, blocking=True)
-            )
-            return
-
-        async def auto_shutoff(now):
-            """Turn off entity after max runtime."""
-            state = self.hass.states.get(entity_id)
-            if _entity_state_is_on(entity_id, state):
-                _LOGGER.warning("Max runtime reached for %s (%d min) - auto shutting off", entity_id, max_minutes)
-                domain = entity_id.split(".")[0] if "." in entity_id else "switch"
-                try:
-                    await self.hass.services.async_call(domain, "turn_off", {"entity_id": entity_id}, blocking=True)
-                except Exception as e:
-                    _LOGGER.error("Failed to auto-shutoff %s: %s", entity_id, e)
-
-            # Clean up timer reference
-            if entity_id in self._max_runtime_timers:
-                del self._max_runtime_timers[entity_id]
-
-        delay = timedelta(minutes=remaining_minutes)
-        self._max_runtime_timers[entity_id] = async_call_later(
-            self.hass,
-            delay,
-            auto_shutoff
-        )
-        turn_off_time_ms = int((time.time() + (remaining_minutes * 60)) * 1000)
-        # If run was started by button (e.g. "Run for 20 min"), show button's end time, not max_runtime
-        active_buttons = self.entry.options.get(STORAGE_ACTIVE_BUTTONS, {}) or {}
-        btn_data = active_buttons.get(entity_id) if isinstance(active_buttons, dict) else None
-        if isinstance(btn_data, dict) and btn_data.get("timer_end") is not None:
-            try:
-                btn_end_ms = int(btn_data["timer_end"])
-                if btn_end_ms > 0 and btn_end_ms < turn_off_time_ms:
-                    turn_off_time_ms = btn_end_ms
-            except (TypeError, ValueError):
-                pass
-        self._max_runtime_turn_off_times[entity_id] = turn_off_time_ms
-
-        # Notify bridge sensor immediately so cards can update
-        self.notify_listeners_immediate()
+            delay = (deadline - dt_util.utcnow()).total_seconds()
+            if delay > 0:
+                self._max_runtime_timers[entity_id] = async_call_later(self.hass, delay, _limit_reached)
+            else:
+                self.hass.async_create_task(_limit_reached(dt_util.utcnow()))
+        self._refresh_turn_off_time(entity_id)
 
     def _stop_max_runtime_monitor(self, entity_id: str) -> None:
-        """Stop monitoring max runtime for entity.
-        
-        Args:
-            entity_id: Entity ID to stop monitoring.
-        """
-        if entity_id in self._max_runtime_timers:
-            self._max_runtime_timers[entity_id]()
-            del self._max_runtime_timers[entity_id]
-        if entity_id in self._max_runtime_turn_off_times:
-            del self._max_runtime_turn_off_times[entity_id]
-            self.notify_listeners_immediate()
+        """Stop monitoring max runtime for entity."""
+        cancel = self._max_runtime_timers.pop(entity_id, None)
+        if cancel:
+            cancel()
+        self._max_runtime_deadlines.pop(entity_id, None)
+        self._refresh_turn_off_time(entity_id)
 
-    async def _async_clear_active_button_on_turn_off(self, entity_id: str) -> None:
-        """Clear active_buttons when entity turns off so 'will be off' resets on next turn-on."""
-        state = self.hass.states.get(entity_id)
-        if state and _entity_state_is_on(entity_id, state):
-            return  # Entity turned back on before this ran — don't wipe new active_buttons
-        active_buttons = dict(self.entry.options.get(STORAGE_ACTIVE_BUTTONS, {}))
-        if entity_id not in active_buttons:
+    def _refresh_turn_off_time(self, entity_id: str) -> None:
+        """Recalculate the turn-off time shown by the cards: when the current run is due to end."""
+        turn_off_ms = None
+        if self._get_run_start(entity_id) is not None:
+            # A button and a slot do not cut each other short; the limit cuts both
+            ends = [end for end in (self._get_button_end(entity_id), self._get_slot_end(entity_id)) if end]
+            deadline = self._get_max_runtime_deadline(entity_id)
+            end = min(filter(None, (max(ends, default=None), deadline)), default=None)
+            if end:
+                turn_off_ms = int(end.timestamp() * 1000)
+        if turn_off_ms == self._max_runtime_turn_off_times.get(entity_id):
             return
-        del active_buttons[entity_id]
+        if turn_off_ms is None:
+            del self._max_runtime_turn_off_times[entity_id]
+        else:
+            self._max_runtime_turn_off_times[entity_id] = turn_off_ms
+        self.notify_listeners_immediate()
+
+    @callback
+    def button_pressed(self, entity_id: str) -> None:
+        """Note a press: it starts a new run, so an unconfirmed turn-off of the previous one is dropped."""
+        self._button_pressed_at[entity_id] = dt_util.utcnow()
+        if not self._is_max_runtime_reached(entity_id):
+            self._cancel_pending_off(entity_id)
+
+    @callback
+    def release_active_button(self, entity_id: str) -> None:
+        """Forget the button of an entity that is off.
+
+        While the entity runs, the button stays until its time is up: cards ask to clear it as soon as
+        the browser's clock says so, and that clock may be wrong. Right after a press the entity may
+        still report the end of its previous run, so then it is checked again a little later.
+        """
+        if self._get_run_start(entity_id) is not None:
+            return
+        cancel = self._button_check_cancels.pop(entity_id, None)
+        if cancel:
+            cancel()
+        pressed_at = self._button_pressed_at.get(entity_id)
+        if pressed_at:
+            settle = BUTTON_SETTLE_SECONDS - (dt_util.utcnow() - pressed_at).total_seconds()
+            if settle > 0:
+
+                @callback
+                def _check_again(_now: datetime) -> None:
+                    self._button_check_cancels.pop(entity_id, None)
+                    self.release_active_button(entity_id)
+
+                self._button_check_cancels[entity_id] = async_call_later(self.hass, settle, _check_again)
+                return
+        self._cancel_button_turn_off(entity_id)
+        self._remove_active_button(entity_id)
+
+    def _get_button_end(self, entity_id: str) -> datetime | None:
+        """Return when the active "Run for" button ends, or None if there is none or it is over."""
+        button = (self.entry.options.get(STORAGE_ACTIVE_BUTTONS) or {}).get(entity_id)
+        if not isinstance(button, dict):
+            return None
+        try:
+            end = dt_util.utc_from_timestamp(int(button.get("timer_end") or 0) / 1000)
+        except (TypeError, ValueError, OverflowError, OSError):
+            return None
+        return end if end > dt_util.utcnow() else None
+
+    def _get_slot_end(self, entity_id: str) -> datetime | None:
+        """Return the end of the slot that keeps the entity on right now, or None.
+
+        A slot without duration only starts the device; it does not hold it on.
+        """
+        if not self.is_enabled:
+            return None
+        now = dt_util.now()
+        items = [item for item in self.items if item.get(ITEM_ENTITY_ID) == entity_id]
+        winning_item = self._get_winning_active_item(items, now)
+        if not self._winning_item_wants_on(entity_id, winning_item):
+            return None
+        return self._calculate_item_end(winning_item, now)
+
+    def _remove_active_button(self, entity_id: str) -> None:
+        """Forget the button run of an entity."""
+        active_buttons = dict(self.entry.options.get(STORAGE_ACTIVE_BUTTONS, {}))
+        if active_buttons.pop(entity_id, None) is None:
+            return
         new_options = {**self.entry.options, STORAGE_ACTIVE_BUTTONS: active_buttons}
         self.hass.config_entries.async_update_entry(self.entry, options=new_options)
         self.notify_listeners_immediate()
@@ -1656,29 +1594,9 @@ class SchedulerCoordinator:
         if delay_sec <= 0:
             return
 
-        @callback
-        def _fire(_dt: datetime) -> None:
+        async def _fire(_dt: datetime) -> None:
             self._button_turn_off_cancels.pop(entity_id, None)
-
-            async def _do() -> None:
-                try:
-                    domain = entity_id.split(".", 1)[0]
-                    await self.hass.services.async_call(
-                        domain,
-                        SERVICE_TURN_OFF,
-                        {"entity_id": entity_id},
-                        blocking=True,
-                    )
-                except Exception as e:
-                    _LOGGER.warning("Button turn-off failed for %s: %s", entity_id, e)
-                active_buttons = dict(self.entry.options.get(STORAGE_ACTIVE_BUTTONS, {}))
-                if entity_id in active_buttons:
-                    del active_buttons[entity_id]
-                    new_opts = {**self.entry.options, STORAGE_ACTIVE_BUTTONS: active_buttons}
-                    self.hass.config_entries.async_update_entry(self.entry, options=new_opts)
-                self.notify_listeners_immediate()
-
-            self.hass.async_create_task(_do())
+            await self._async_end_button(entity_id)
 
         self._button_turn_off_cancels[entity_id] = async_call_later(
             self.hass,
@@ -1686,14 +1604,27 @@ class SchedulerCoordinator:
             _fire,
         )
 
+    async def _async_end_button(self, entity_id: str) -> None:
+        """The time of a button is up: turn the entity off, unless a slot keeps it on."""
+        slot_goes_on = self._get_slot_end(entity_id) is not None
+        self._remove_active_button(entity_id)
+        if slot_goes_on:
+            self._refresh_turn_off_time(entity_id)
+        else:
+            await self._async_request_off(entity_id)
+
     def _restore_button_turn_off_timers(self) -> None:
-        """Cancel all button timers and re-schedule from active_buttons (startup/reload)."""
+        """Cancel all button timers and re-schedule from active_buttons (startup/reload).
+
+        A button whose time is up is ended now: it ran out while the integration was not running,
+        or just before a reload that came ahead of its timer.
+        """
         import time as _time
         for eid in list(self._button_turn_off_cancels.keys()):
             self._cancel_button_turn_off(eid)
         now_ms = int(_time.time() * 1000)
         active_buttons = self.entry.options.get(STORAGE_ACTIVE_BUTTONS, {}) or {}
-        for eid, data in active_buttons.items():
+        for eid, data in list(active_buttons.items()):
             if not eid or not isinstance(data, dict):
                 continue
             timer_end = data.get("timer_end")
@@ -1703,9 +1634,8 @@ class SchedulerCoordinator:
                 te_ms = int(timer_end)
             except (TypeError, ValueError):
                 continue
-            # Always schedule (when te_ms <= now_ms, delay is 0 so turn_off runs immediately after restart)
-            self._schedule_button_turn_off(eid, te_ms)
             if te_ms > now_ms:
-                # Sync bridge display: override max_runtime_turn_off_times so "will be off"
-                # shows the button's duration, not the entity-level max_runtime.
-                self._max_runtime_turn_off_times[eid] = te_ms
+                self._schedule_button_turn_off(eid, te_ms)
+                self._refresh_turn_off_time(eid)
+            else:
+                self.hass.async_create_task(self._async_end_button(eid))

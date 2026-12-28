@@ -8,7 +8,7 @@ Home Assistant custom integration for schedule management. **For the Lovelace UI
 
 - Schedule management for switch, input_boolean, light, fan, cover, climate, and water_heater entities
 - Multiple entities in one instance; time, duration (optional), weekdays
-- Custom service_start/service_end per item; conflict protection; overlapping schedules
+- Custom service_start/service_end per item (services of the entity's own domain, applied to that entity only); conflict protection; overlapping schedules
 - **Per-entity max run time** (optional): set in the integration options for multiple entities. When set, the integration turns the entity off after that many minutes whenever the device is on and Home Assistant is running—regardless of how it was turned on (schedule, button, or manually). Supported domains include switch, climate, water_heater, and others the scheduler controls.
 
 The integration schedules turn-on/turn-off by setting deferred callbacks in code via `async_call_later()`. It does not use automations or timer entities. After an HA restart, it rebuilds the schedule from config, enforces the current schedule state once per entity (so devices recover if HA was down), then reschedules timers.
@@ -44,12 +44,12 @@ The integration schedules turn-on/turn-off by setting deferred callbacks in code
 | **set_enabled** | Enable or disable the scheduler (master switch: when off, no slots run). Example: turn off the schedule while on vacation without deleting slots. | `entry_id`, `enabled` |
 | **toggle_enabled** | Toggle scheduler on/off. Example: single button or scene to start or pause the schedule. | `entry_id` |
 | **set_active_button** | Mark a "RUN FOR" button as active (used by button card). | `entry_id`, `entity_id`, `button_id`, `timer_end`, `duration` |
-| **clear_active_button** | Clear active button when entity turns off. | `entry_id`, `entity_id` |
+| **clear_active_button** | Clear active button when entity turns off. Has no effect while the entity is on. | `entry_id`, `entity_id` |
 | **register_entity_for_last_run** | Register an entity for “latest activity” tracking (used by status card). | `entry_id`, `entity_id` |
 | **enable_all_slots** | Set every schedule slot to enabled in one call (slots keep their time/weekdays; only the enabled flag is set to true). Example: scene that turns the scheduler on and re-enables all slots after you had disabled some. | `entry_id` |
 | **set_entity_max_runtime** | Set per-entity max run time in minutes (entity is turned off after that time whenever it is on, regardless of how it was turned on). Example: automation or options UI to cap run time for a boiler or climate entity. | `entry_id`, `entities` (list of `{ entity_id, max_minutes }`) |
 
-All services are in domain `homie_scheduler`. Cards use these services internally; manual calls are rarely needed.
+All services are in domain `homie_scheduler`. A user needs permission to control an entity to change its slots, max run time or button. Cards use these services internally; manual calls are rarely needed.
 
 **Weekdays:** In `add_item` and `update_item`, `weekdays` is a list of integers **0–6**: **0 = Monday**, 1 = Tuesday, …, 6 = Sunday (ISO weekday). Example: `[0, 1, 2, 3, 4]` = weekdays only.
 
@@ -75,9 +75,15 @@ The integration includes several mechanisms to recover gracefully from Home Assi
 
 **State change triggers reschedule.** On every `state_changed` event for a tracked entity, the integration runs a full reschedule and enforce cycle for that entity (`_async_reschedule_entity`). This ensures that `max_runtime_turn_off_times` and per-entity timers are always up to date — for example, when an entity transitions from `unknown` to `on` after a network reconnect, the enforce step immediately sets the correct turn-off time so cards can display "will be off in …".
 
+**Turn-off is repeated until confirmed.** When a slot, button or max run time turns a device off, the integration waits for the device to report `off`. If it does not, the command is repeated after 10 seconds and then with growing pauses, up to 5 minutes. If the device is unavailable at that moment, it is turned off as soon as it is back.
+
+**Lost connection does not reset timers.** `unavailable` and `unknown` are not treated as a turn-off: the max run time keeps counting from the moment the device was turned on, and the button timer keeps running.
+
 **Unknown → off: confirm turn-off on the device.** When a device goes through `unknown` or `unavailable` (e.g. Zigbee bridge reconnect) and then reports `off`, the integration sends an explicit `turn_off` command to the device as a safety measure. This guards against stale state where the device might physically still be on but the integration received `off` as the default power-on state.
 
 **Expired button timers after downtime.** The "RUN FOR" button sets a server-side turn-off timer that is persisted in `active_buttons`. When the integration restarts, `_restore_button_turn_off_timers` reschedules all button timers. If a timer has already expired during downtime (e.g. HA was off for longer than the button duration), the turn-off fires immediately with zero delay so the device is switched off as soon as the integration is back.
+
+**Button and slot together.** If a "RUN FOR" run overlaps a slot, the device runs until the later of the two ends. Max run time still limits the whole run. The end of a button run is calculated on the server from `duration`; `timer_end` comes from the browser's clock and is used only if there is no duration.
 
 **Button duration preserved in display.** When the max-runtime monitor starts for an entity that was turned on via a button (e.g. "Run for 20 min"), the integration checks `active_buttons` and writes the earlier of the two deadlines (button end vs. max run time) into `max_runtime_turn_off_times`. This prevents the card from briefly showing the button duration and then switching to the longer max run time.
 

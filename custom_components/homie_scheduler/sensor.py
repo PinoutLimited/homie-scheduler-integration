@@ -114,12 +114,13 @@ class SchedulerBridgeSensor(SensorEntity):
         active_buttons = self._entry.options.get(STORAGE_ACTIVE_BUTTONS, {})
         
         # Get max_runtime turn-off times (from coordinator) so cards can show countdown when boiler runs under max_runtime
-        max_runtime_turn_off_times = self._coordinator._max_runtime_turn_off_times
+        # (a copy: HA compares old and new attributes and would miss changes made inside the same dict)
+        max_runtime_turn_off_times = dict(self._coordinator._max_runtime_turn_off_times)
         
         # Entity max runtime limits (entity_id -> minutes) — read via coordinator (subentries + options fallback)
         entity_max_runtime = self._coordinator._get_entity_max_runtime()
         # Last run per entity: {entity_id: {started_at, ended_at, duration_minutes}} for status card
-        entity_last_runs = getattr(self._coordinator, "_entity_last_run", {}) or {}
+        entity_last_runs = dict(getattr(self._coordinator, "_entity_last_run", {}) or {})
 
         return {
             ATTR_ENTRY_ID: self._entry.entry_id,
