@@ -28,7 +28,7 @@
 
 ### Compatibility
 
-- Tested with Homie Scheduler Cards 1.1.5 and Home Assistant 2026.12.
+- Tested with Homie Scheduler Cards 1.2.0 and Home Assistant 2026.12.
 
 ## [1.1.0]
 
