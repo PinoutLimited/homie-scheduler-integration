@@ -703,12 +703,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             # Get coordinator
             coordinator = hass.data[DOMAIN].get(entry_id)
             if not coordinator:
-                _LOGGER.error(
-                    "Entry %s not found. Available: %s",
-                    entry_id,
-                    list(hass.data.get(DOMAIN, {}).keys()),
-                )
-                return
+                raise ServiceValidationError(f"Entry {entry_id} not found")
             
             # Get current active buttons
             entry = coordinator.entry
@@ -750,8 +745,12 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                 coordinator.notify_listeners_immediate()
             except Exception as e:
                 _LOGGER.error("Error reloading coordinator: %s", e)
+                raise
+        except ServiceValidationError:
+            raise
         except Exception as e:
             _LOGGER.error("Error in handle_set_active_button: %s", e, exc_info=True)
+            raise  # The card must not start a run whose end is not registered
 
     async def handle_clear_active_button(call: ServiceCall) -> None:
         """Handle clear_active_button service call."""

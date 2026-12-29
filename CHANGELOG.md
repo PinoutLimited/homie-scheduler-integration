@@ -17,6 +17,10 @@
 - **Simultaneous changes:** a slot start, slot end or button end is no longer lost when settings are saved or a card is used in that same moment.
 - **Slots without duration:** a device turned off by hand, by a button or by max run time is no longer switched on again right away. It stays off until the next slot.
 - **Turning off by hand in the first minute of a slot** is kept until the end of the slot. Previously the device was switched on again at once.
+- **Devices that show up late:** a slot now runs when the device comes back as off after its start or after an HA restart; previously the whole slot was skipped. A device that is still on when it appears after a restart, outside its slots, is switched off.
+- **Lost turn-on:** after a slot whose turn-on never arrived, switching the device on by hand is no longer undone at once.
+- **Clock change:** a slot on the morning the clock changes is no longer missed.
+- **`set_active_button`** reports an error when the end of the run cannot be registered.
 - **Cards** are updated when only the turn-off time or the last run changes.
 - **Climate slots:** switching off the duration of a slot, or changing its mode to Off, is saved. Previously the integration refused what the card sent.
 - **Slots made in the card for `input_boolean`, `light` or `fan`** now switch the device. The card stored `switch.turn_on`/`turn_off` for them, which has no effect on other devices; already stored slots work too.

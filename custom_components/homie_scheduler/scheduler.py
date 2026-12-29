@@ -613,7 +613,9 @@ class SchedulerCoordinator:
                     if item.get(ITEM_ENTITY_ID) == entity_id and item.get(ITEM_ENABLED, True)
                 ]
                 winning_item = self._get_winning_active_item(items_for_entity, now)
-                if winning_item:
+                # An "off" that ended no run (device back after a restart or a lost connection) is not a
+                # turn-off. A slot without duration stays blocked: it is not started late.
+                if winning_item and (run_started is not None or _item_duration_minutes(winning_item) is None):
                     # A slot without duration counts as active until midnight
                     slot_end = self._calculate_item_end(winning_item, now) or (
                         dt_util.start_of_local_day(now) + timedelta(days=1)
@@ -700,7 +702,7 @@ class SchedulerCoordinator:
                 # Schedule this entity's next transition (per-entity timer)
                 next_transition = self._calculate_next_transition_for_entity(entity_items, now, active_items)
                 if next_transition:
-                    delay = (next_transition - now).total_seconds()
+                    delay = next_transition.timestamp() - now.timestamp()  # real seconds, also across a clock change
                     self._entity_next_transition[entity_id] = next_transition
                     
                     if delay <= 0:
@@ -774,6 +776,15 @@ class SchedulerCoordinator:
         """
         try:
             switch_state = self.hass.states.get(entity_id)
+            if (
+                self._cold_start
+                and not should_be_on
+                and _entity_is_unreachable(switch_state)
+                and not self._get_button_end(entity_id)
+            ):
+                # The device appears later, maybe still on: turn it off then
+                await self._async_request_off(entity_id)
+                return
             if not switch_state:
                 _LOGGER.warning(
                     "Entity %s not found. Please check:\n"
@@ -898,7 +909,11 @@ class SchedulerCoordinator:
                 self._refresh_turn_off_time(entity_id)
                 self._shorten_active_button(entity_id)
 
-            elif is_on and entity_id not in self._pending_off:
+            elif not is_on:
+                # Nothing left to end, also when the slot's turn-on was lost
+                entity_state["scheduler_controlled_on"] = False
+
+            elif entity_id not in self._pending_off:
                 # Need to turn off when: scheduler_controlled, or just past slot end (recovery), or winning slot wants off
                 now = dt_util.now()
                 if winning_item is not None:
@@ -932,6 +947,7 @@ class SchedulerCoordinator:
 
     async def _async_start_slot(self, entity_id: str, service_start: dict[str, Any]) -> None:
         """Apply service_start and mark the run as controlled by the schedule."""
+        self._cancel_pending_off(entity_id)
         # Set before the call so state_changed sees it immediately
         self._entity_states.setdefault(entity_id, {})["scheduler_controlled_on"] = True
         if entity_id.split(".")[0] == "climate":
@@ -1082,7 +1098,7 @@ class SchedulerCoordinator:
                 cancel()
             self._entity_next_transition.pop(entity_id, None)
             if next_transition:
-                delay = (next_transition - now).total_seconds()
+                delay = next_transition.timestamp() - now.timestamp()  # real seconds, also across a clock change
                 self._entity_next_transition[entity_id] = next_transition
                 if delay <= 0:
                     self.hass.async_create_task(self._async_handle_entity_transition(entity_id))
