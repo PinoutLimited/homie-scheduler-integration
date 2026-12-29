@@ -21,6 +21,15 @@ SCHEDULER_TURN_ON_WINDOW_SECONDS: Final = 10
 # only if "now" is within this many seconds after the slot end (e.g. 10 min). Longer gap = no auto turn-off.
 RECOVERY_AFTER_SLOT_END_SECONDS: Final = 600  # 10 min
 
+# A turn-off is repeated until the entity reports off; the pause doubles from MIN up to MAX
+# A device may report late, so an "off" this soon after a button press can belong to the previous run
+BUTTON_SETTLE_SECONDS: Final = 15
+
+TURN_OFF_RETRY_MIN_SECONDS: Final = 10
+TURN_OFF_RETRY_MAX_SECONDS: Final = 300
+# An entity that does not exist in HA is given up after this many checks (about 30 min)
+TURN_OFF_GIVE_UP_MISSING_ATTEMPTS: Final = 10
+
 # Schedule item keys
 ITEM_ID: Final = "id"
 ITEM_ENTITY_ID: Final = "entity_id"  # Entity this item controls

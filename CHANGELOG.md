@@ -1,5 +1,39 @@
 # Changelog
 
+## [1.2.0]
+
+### Fixed
+
+- **Disabled slots no longer keep the device on:** a disabled slot was still treated as active during its time window. A slot ending inside that window did not turn the device off (it ran until max run time), and a manual turn-off was immediately reverted.
+- **Max run time always applies:** also while the scheduler is disabled, after a running slot is deleted or disabled, and when the limit is added or changed during a run. A lost connection no longer restarts the countdown; it counts from the moment the device was turned on, also across climate mode changes.
+- **Turn-off is confirmed:** if the device does not report off, the command is repeated after 10 s, then with growing pauses up to 5 min. Previously a lost command left the device on, and reaching max run time inside a slot sent commands in a tight loop.
+- **Lost connection:** a slot, button or max run time that ends while the device is unavailable is applied when it is back.
+- **"Run for" button:**
+  - The timer survives a lost connection and an HA restart. A timer that expired while HA was down now does turn the device off (unless an active slot keeps it on).
+  - The end is calculated on the server from the duration, so a wrong clock on the phone or tablet no longer shifts or cancels it. `clear_active_button` has no effect while the device is on.
+  - A press within 10 minutes after a slot is no longer switched off at once. The same goes for turning the device on by hand.
+  - A device that reports its state late no longer loses the button.
+  - A slot and a button no longer cut each other short: the device runs until the later end. Max run time still applies.
+- **Simultaneous changes:** a slot start, slot end or button end is no longer lost when settings are saved or a card is used in that same moment.
+- **Slots without duration:** a device turned off by hand, by a button or by max run time is no longer switched on again right away. It stays off until the next slot.
+- **Turning off by hand in the first minute of a slot** is kept until the end of the slot. Previously the device was switched on again at once.
+- **Devices that show up late:** a slot now runs when the device comes back as off after its start or after an HA restart; previously the whole slot was skipped. A device that is still on when it appears after a restart, outside its slots, is switched off.
+- **Lost turn-on:** after a slot whose turn-on never arrived, switching the device on by hand is no longer undone at once.
+- **Clock change:** a slot on the morning the clock changes is no longer missed.
+- **`set_active_button`** reports an error when the end of the run cannot be registered.
+- **Cards** are updated when only the turn-off time or the last run changes.
+- **Climate slots:** switching off the duration of a slot, or changing its mode to Off, is saved. Previously the integration refused what the card sent.
+- **Slots made in the card for `input_boolean`, `light` or `fan`** now switch the device. The card stored `switch.turn_on`/`turn_off` for them, which has no effect on other devices; already stored slots work too.
+
+### Security
+
+- Changing slots, max run time, buttons or the enabled state now requires permission to control the affected entities. Previously a read-only user could switch devices and run admin-only services through a slot.
+- A slot can only call services of its own entity's domain (or `homeassistant.turn_on`/`turn_off`; `switch.turn_on`/`turn_off` is treated the same), and always targets its own entity. Slots with other services are rejected; already stored ones no longer run them.
+
+### Compatibility
+
+- Tested with Homie Scheduler Cards 1.2.0 and Home Assistant 2026.12.
+
 ## [1.1.0]
 
 ### Fault tolerance

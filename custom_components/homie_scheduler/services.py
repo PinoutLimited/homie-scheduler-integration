@@ -1,6 +1,7 @@
 """Service handlers for Scheduler integration."""
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 import logging
 import re
 import time
@@ -9,8 +10,10 @@ import uuid
 
 import voluptuous as vol
 
+from homeassistant.auth.permissions.const import POLICY_CONTROL
 from homeassistant.core import HomeAssistant, ServiceCall
-from homeassistant.helpers import config_validation as cv
+from homeassistant.exceptions import ServiceValidationError, Unauthorized, UnknownUser
+from homeassistant.helpers import config_validation as cv, entity_registry as er
 
 from .const import (
     ATTR_DURATION,
@@ -47,7 +50,7 @@ from .const import (
     STORAGE_ACTIVE_BUTTONS,
     WEEKDAYS,
 )
-from .scheduler import SchedulerCoordinator
+from .scheduler import resolve_slot_service
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -116,6 +119,7 @@ SERVICE_UPDATE_ITEM_SCHEMA = vol.Schema(
         vol.Optional(ITEM_ENABLED): cv.boolean,
         vol.Optional(ITEM_TIME): cv.string,
         vol.Optional(ITEM_DURATION): vol.Any(cv.positive_int, None),
+        vol.Optional("clear_duration"): cv.boolean,  # Sent by cards up to 1.1.4 instead of duration: null
         vol.Optional(ITEM_WEEKDAYS): vol.All(
             cv.ensure_list,
             [vol.In(WEEKDAYS)],
@@ -222,6 +226,55 @@ def validate_item(item: dict[str, Any]) -> bool:
     return True
 
 
+async def _async_check_control(hass: HomeAssistant, call: ServiceCall, entity_ids: set[str]) -> None:
+    """Raise Unauthorized unless the calling user may control every entity.
+
+    Slots run without a user, so permissions have to be checked when they are changed.
+    Calls without a user (automations, scripts) are allowed, as in Home Assistant itself.
+    """
+    if call.context.user_id is None:
+        return
+    user = await hass.auth.async_get_user(call.context.user_id)
+    if user is None:
+        raise UnknownUser(context=call.context, permission=POLICY_CONTROL)
+    for entity_id in entity_ids:
+        if not user.permissions.check_entity(entity_id, POLICY_CONTROL):
+            raise Unauthorized(context=call.context, entity_id=entity_id, permission=POLICY_CONTROL)
+
+
+def _affected_entities(hass: HomeAssistant, call: ServiceCall) -> set[str]:
+    """Return the entities whose control a service call changes."""
+    data = call.data
+    coordinator = hass.data.get(DOMAIN, {}).get(data.get(ATTR_ENTRY_ID))
+    options = coordinator.entry.options if coordinator else {}
+    stored_items = options.get("items", [])
+    entity_ids: set[str | None] = {data.get(ATTR_ENTITY_ID)}
+
+    if call.service in (SERVICE_UPDATE_ITEM, SERVICE_DELETE_ITEM):
+        entity_ids |= {i.get(ITEM_ENTITY_ID) for i in stored_items if i.get(ITEM_ID) == data[ATTR_ITEM_ID]}
+    elif call.service in (SERVICE_SET_ITEMS, SERVICE_ENABLE_ALL_SLOTS):
+        entity_ids |= {i.get(ITEM_ENTITY_ID) for i in [*stored_items, *data.get(ATTR_ITEMS, [])]}
+    elif call.service in (SERVICE_SET_ENABLED, SERVICE_TOGGLE_ENABLED):
+        # Same right as for the scheduler's own switch
+        entity_ids.add(
+            er.async_get(hass).async_get_entity_id("switch", DOMAIN, f"{data[ATTR_ENTRY_ID]}_schedule_enabled")
+        )
+    elif call.service == SERVICE_SET_ENTITY_MAX_RUNTIME:
+        entity_ids |= set(options.get(CONF_ENTITY_MAX_RUNTIME, {}))
+        entity_ids |= {e[ATTR_ENTITY_ID] for e in data["entities"]}
+    return {entity_id for entity_id in entity_ids if entity_id}
+
+
+def validate_slot_services(item: dict[str, Any]) -> None:
+    """Raise ServiceValidationError if a slot would call a service that is not for its own entity."""
+    for key in (ITEM_SERVICE_START, ITEM_SERVICE_END):
+        if item.get(key):
+            try:
+                resolve_slot_service(item[ITEM_ENTITY_ID], item[key])
+            except ValueError as e:
+                raise ServiceValidationError(str(e)) from e
+
+
 async def async_setup_services(hass: HomeAssistant) -> None:
     """Set up services for scheduler."""
 
@@ -250,6 +303,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                 if ITEM_DURATION not in item:
                     item[ITEM_DURATION] = default_duration
                 validate_item(item)
+                validate_slot_services(item)
             
             # Generate IDs for items without one
             for item in items:
@@ -267,6 +321,8 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                 await coordinator.async_reload()
             except Exception as e:
                 _LOGGER.error("Error reloading coordinator: %s", e)
+        except ServiceValidationError:
+            raise
         except Exception as e:
             _LOGGER.error("Error in handle_set_items: %s", e, exc_info=True)
 
@@ -385,6 +441,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             except vol.Invalid as e:
                 _LOGGER.error("Invalid item data: %s", e)
                 return  # Don't raise, just return
+            validate_slot_services(new_item)
             
             # Get current items
             entry = coordinator.entry
@@ -405,6 +462,8 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             except Exception as e:
                 _LOGGER.error("Error reloading coordinator: %s", e)
 
+        except ServiceValidationError:
+            raise
         except Exception as e:
             _LOGGER.error("Error in handle_add_item: %s", e, exc_info=True)
             # Don't re-raise - just log the error to prevent HA crash
@@ -442,7 +501,6 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             
             # Update item
             updated_item = items[item_index].copy()
-            old_item = items[item_index].copy()
             
             if ITEM_ENTITY_ID in call.data:
                 updated_item[ITEM_ENTITY_ID] = call.data[ITEM_ENTITY_ID]
@@ -464,6 +522,9 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                     updated_item.pop(ITEM_SERVICE_END, None)
                 else:
                     updated_item[ITEM_SERVICE_END] = call.data[ITEM_SERVICE_END]
+            if call.data.get("clear_duration"):
+                updated_item.pop(ITEM_DURATION, None)
+                updated_item.pop(ITEM_SERVICE_END, None)
             if "title" in call.data:
                 title = call.data["title"]
                 if title is not None and str(title).strip():
@@ -473,33 +534,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             
             # Validate
             validate_item(updated_item)
-            
-            # Log changes for debugging
-            changes = []
-            if ITEM_ENTITY_ID in call.data and old_item.get(ITEM_ENTITY_ID) != updated_item[ITEM_ENTITY_ID]:
-                changes.append(f"entity_id: {old_item.get(ITEM_ENTITY_ID)} → {updated_item[ITEM_ENTITY_ID]}")
-            if ITEM_TIME in call.data and old_item.get(ITEM_TIME) != updated_item[ITEM_TIME]:
-                changes.append(f"time: {old_item.get(ITEM_TIME)} → {updated_item[ITEM_TIME]}")
-            if ITEM_DURATION in call.data and old_item.get(ITEM_DURATION) != updated_item[ITEM_DURATION]:
-                changes.append(f"duration: {old_item.get(ITEM_DURATION)} → {updated_item[ITEM_DURATION]}")
-            if ITEM_WEEKDAYS in call.data and old_item.get(ITEM_WEEKDAYS) != updated_item[ITEM_WEEKDAYS]:
-                changes.append(f"weekdays: {old_item.get(ITEM_WEEKDAYS)} → {updated_item[ITEM_WEEKDAYS]}")
-            if ITEM_ENABLED in call.data and old_item.get(ITEM_ENABLED) != updated_item[ITEM_ENABLED]:
-                changes.append(f"enabled: {old_item.get(ITEM_ENABLED)} → {updated_item[ITEM_ENABLED]}")
-            if ITEM_SERVICE_START in call.data:
-                old_service_start = old_item.get(ITEM_SERVICE_START, {})
-                new_service_start = updated_item.get(ITEM_SERVICE_START, {})
-                old_hvac = old_service_start.get("value", {}).get("hvac_mode") if isinstance(old_service_start, dict) else None
-                new_hvac = new_service_start.get("value", {}).get("hvac_mode") if isinstance(new_service_start, dict) else None
-                if old_hvac != new_hvac:
-                    changes.append(f"service_start.hvac_mode: {old_hvac} → {new_hvac}")
-            if ITEM_SERVICE_END in call.data:
-                old_service_end = old_item.get(ITEM_SERVICE_END, {})
-                new_service_end = updated_item.get(ITEM_SERVICE_END, {})
-                old_hvac = old_service_end.get("value", {}).get("hvac_mode") if isinstance(old_service_end, dict) else None
-                new_hvac = new_service_end.get("value", {}).get("hvac_mode") if isinstance(new_service_end, dict) else None
-                if old_hvac != new_hvac:
-                    changes.append(f"service_end.hvac_mode: {old_hvac} → {new_hvac}")
+            validate_slot_services(updated_item)
             
             # Replace item
             items[item_index] = updated_item
@@ -513,6 +548,8 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                 await coordinator.async_reload()
             except Exception as e:
                 _LOGGER.error("Error reloading coordinator: %s", e)
+        except ServiceValidationError:
+            raise
         except Exception as e:
             _LOGGER.error("Error in handle_update_item: %s", e, exc_info=True)
 
@@ -659,15 +696,14 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                 _LOGGER.error("Missing timer_end in set_active_button call")
                 return
             
+            if duration:
+                # Cards send timer_end = browser clock + duration, and that clock may be wrong
+                timer_end = int(time.time() * 1000) + duration * 60 * 1000
+
             # Get coordinator
             coordinator = hass.data[DOMAIN].get(entry_id)
             if not coordinator:
-                _LOGGER.error(
-                    "Entry %s not found. Available: %s",
-                    entry_id,
-                    list(hass.data.get(DOMAIN, {}).keys()),
-                )
-                return
+                raise ServiceValidationError(f"Entry {entry_id} not found")
             
             # Get current active buttons
             entry = coordinator.entry
@@ -679,7 +715,6 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             
             if max_runtime_minutes > 0:
                 # Calculate max allowed timer_end
-                import time
                 now_ms = int(time.time() * 1000)
                 max_allowed_timer_end = now_ms + (max_runtime_minutes * 60 * 1000)
                 
@@ -704,13 +739,18 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             # Update options and refresh scheduler (recalc next transition + set timer, like old version)
             new_options = {**entry.options, STORAGE_ACTIVE_BUTTONS: active_buttons}
             hass.config_entries.async_update_entry(entry, options=new_options)
+            coordinator.button_pressed(entity_id)
             try:
                 await coordinator.async_reload()
                 coordinator.notify_listeners_immediate()
             except Exception as e:
                 _LOGGER.error("Error reloading coordinator: %s", e)
+                raise
+        except ServiceValidationError:
+            raise
         except Exception as e:
             _LOGGER.error("Error in handle_set_active_button: %s", e, exc_info=True)
+            raise  # The card must not start a run whose end is not registered
 
     async def handle_clear_active_button(call: ServiceCall) -> None:
         """Handle clear_active_button service call."""
@@ -732,20 +772,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                 )
                 return
             
-            # Cancel server-side button turn-off timer so we don't turn off later
-            coordinator._cancel_button_turn_off(entity_id)
-
-            # Get current active buttons
-            entry = coordinator.entry
-            active_buttons = dict(entry.options.get(STORAGE_ACTIVE_BUTTONS, {}))
-            
-            # Remove active button for this entity
-            if entity_id in active_buttons:
-                del active_buttons[entity_id]
-            
-            # Update options and refresh scheduler (recalc next transition + set timer, like old version)
-            new_options = {**entry.options, STORAGE_ACTIVE_BUTTONS: active_buttons}
-            hass.config_entries.async_update_entry(entry, options=new_options)
+            coordinator.release_active_button(entity_id)
             try:
                 await coordinator.async_reload()
                 coordinator.notify_listeners_immediate()
@@ -835,12 +862,21 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         }
     )
 
+    def _guarded(handler: Callable[[ServiceCall], Awaitable[None]]) -> Callable[[ServiceCall], Awaitable[None]]:
+        """Run a handler only if the calling user may control everything it affects."""
+
+        async def _checked(call: ServiceCall) -> None:
+            await _async_check_control(hass, call, _affected_entities(hass, call))
+            await handler(call)
+
+        return _checked
+
     # Register services with error handling
     try:
         hass.services.async_register(
             DOMAIN,
             SERVICE_SET_ITEMS,
-            handle_set_items,
+            _guarded(handle_set_items),
             schema=SERVICE_SET_ITEMS_SCHEMA,
         )
     except Exception as e:
@@ -850,7 +886,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         hass.services.async_register(
             DOMAIN,
             SERVICE_ADD_ITEM,
-            handle_add_item,
+            _guarded(handle_add_item),
             schema=SERVICE_ADD_ITEM_SCHEMA,
         )
     except Exception as e:
@@ -860,7 +896,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         hass.services.async_register(
             DOMAIN,
             SERVICE_UPDATE_ITEM,
-            handle_update_item,
+            _guarded(handle_update_item),
             schema=SERVICE_UPDATE_ITEM_SCHEMA,
         )
     except Exception as e:
@@ -870,7 +906,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         hass.services.async_register(
             DOMAIN,
             SERVICE_DELETE_ITEM,
-            handle_delete_item,
+            _guarded(handle_delete_item),
             schema=SERVICE_DELETE_ITEM_SCHEMA,
         )
     except Exception as e:
@@ -880,7 +916,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         hass.services.async_register(
             DOMAIN,
             SERVICE_SET_ENABLED,
-            handle_set_enabled,
+            _guarded(handle_set_enabled),
             schema=SERVICE_SET_ENABLED_SCHEMA,
         )
     except Exception as e:
@@ -890,7 +926,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         hass.services.async_register(
             DOMAIN,
             SERVICE_TOGGLE_ENABLED,
-            handle_toggle_enabled,
+            _guarded(handle_toggle_enabled),
             schema=SERVICE_TOGGLE_ENABLED_SCHEMA,
         )
     except Exception as e:
@@ -900,7 +936,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         hass.services.async_register(
             DOMAIN,
             SERVICE_SET_ACTIVE_BUTTON,
-            handle_set_active_button,
+            _guarded(handle_set_active_button),
             schema=SERVICE_SET_ACTIVE_BUTTON_SCHEMA,
         )
     except Exception as e:
@@ -910,7 +946,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         hass.services.async_register(
             DOMAIN,
             SERVICE_CLEAR_ACTIVE_BUTTON,
-            handle_clear_active_button,
+            _guarded(handle_clear_active_button),
             schema=SERVICE_CLEAR_ACTIVE_BUTTON_SCHEMA,
         )
     except Exception as e:
@@ -920,7 +956,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         hass.services.async_register(
             DOMAIN,
             SERVICE_ENABLE_ALL_SLOTS,
-            handle_enable_all_slots,
+            _guarded(handle_enable_all_slots),
             schema=SERVICE_ENABLE_ALL_SLOTS_SCHEMA,
         )
     except Exception as e:
@@ -940,7 +976,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         hass.services.async_register(
             DOMAIN,
             SERVICE_SET_ENTITY_MAX_RUNTIME,
-            handle_set_entity_max_runtime,
+            _guarded(handle_set_entity_max_runtime),
             schema=SERVICE_SET_ENTITY_MAX_RUNTIME_SCHEMA,
         )
     except Exception as e:
