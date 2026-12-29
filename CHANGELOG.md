@@ -16,6 +16,7 @@
   - A slot and a button no longer cut each other short: the device runs until the later end. Max run time still applies.
 - **Simultaneous changes:** a slot start, slot end or button end is no longer lost when settings are saved or a card is used in that same moment.
 - **Slots without duration:** a device turned off by hand, by a button or by max run time is no longer switched on again right away. It stays off until the next slot.
+- **Turning off by hand in the first minute of a slot** is kept until the end of the slot. Previously the device was switched on again at once.
 - **Cards** are updated when only the turn-off time or the last run changes.
 - **Climate slots:** switching off the duration of a slot, or changing its mode to Off, is saved. Previously the integration refused what the card sent.
 - **Slots made in the card for `input_boolean`, `light` or `fan`** now switch the device. The card stored `switch.turn_on`/`turn_off` for them, which has no effect on other devices; already stored slots work too.

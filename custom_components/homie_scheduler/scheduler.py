@@ -620,6 +620,7 @@ class SchedulerCoordinator:
                     )
                     entity_state = self._entity_states.get(entity_id, {"scheduler_controlled_on": False})
                     entity_state["blocked_until"] = slot_end
+                    entity_state["blocked_at"] = now
                     self._entity_states[entity_id] = entity_state
             except Exception:
                 pass
@@ -797,7 +798,9 @@ class SchedulerCoordinator:
                 if blocked_until:
                     now = dt_util.now()
                     if now < blocked_until:
-                        # Check if we're at the start of a new slot (within 60s of any active item start)
+                        # Check if we're at the start of a new slot (within 60s of any active item start).
+                        # The slot during which it was turned off is not new.
+                        blocked_at = entity_state["blocked_at"]
                         at_new_slot_start = False
                         for item in items:
                             if not self._is_item_active(item, now):
@@ -819,7 +822,7 @@ class SchedulerCoordinator:
                             if now.weekday() not in weekdays:
                                 continue
                             duration_min = _item_duration_minutes(item)
-                            if (now - start_dt).total_seconds() < 60 and (now - start_dt).total_seconds() >= 0:
+                            if start_dt > blocked_at and 0 <= (now - start_dt).total_seconds() < 60:
                                 at_new_slot_start = True
                                 break
                         if at_new_slot_start:
