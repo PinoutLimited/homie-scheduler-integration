@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [1.2.0]
 
 ### Fixed
 
@@ -25,6 +25,10 @@
 
 - Changing slots, max run time, buttons or the enabled state now requires permission to control the affected entities. Previously a read-only user could switch devices and run admin-only services through a slot.
 - A slot can only call services of its own entity's domain (or `homeassistant.turn_on`/`turn_off`; `switch.turn_on`/`turn_off` is treated the same), and always targets its own entity. Slots with other services are rejected; already stored ones no longer run them.
+
+### Compatibility
+
+- Tested with Homie Scheduler Cards 1.1.5 and Home Assistant 2026.12.
 
 ## [1.1.0]
 
